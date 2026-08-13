@@ -38,11 +38,12 @@ class DbConnectionSettings:
 class PrinterSettings:
     ip: str = ""
     port: int = 9100
-    dpi: int = 203
+    dpi: int = 300
     width_mm: float = 100.0
-    height_mm: float = 50.0
+    height_mm: float = 45.72  # ~LL540 @ 300dpi, dokładny wymiar referencyjnej etykiety
     timeout_s: float = 5.0
     cutter_enabled: bool = True
+    darkness: int = 20  # ZPL ~SD scale: 0 (najjaśniej) - 30 (najciemniej)
 
     def is_configured(self) -> bool:
         return bool(self.ip)

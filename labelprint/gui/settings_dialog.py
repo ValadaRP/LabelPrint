@@ -123,6 +123,12 @@ class PrinterSettingsTab(QWidget):
         self.timeout_input.setValue(printer_settings.timeout_s)
         self.cutter_checkbox = QCheckBox("Drukarka ma gilotynę — obcinaj po każdej etykiecie")
         self.cutter_checkbox.setChecked(printer_settings.cutter_enabled)
+        self.darkness_input = QSpinBox()
+        self.darkness_input.setRange(0, 30)
+        self.darkness_input.setValue(printer_settings.darkness)
+        self.darkness_input.setToolTip(
+            "0 = najjaśniej, 30 = najciemniej. Zwiększ, jeśli wydruki wychodzą blade."
+        )
         self.test_button = QPushButton("Testuj połączenie z drukarką")
         self.test_button.clicked.connect(self._on_test)
         self.test_result_label = QLabel("")
@@ -134,6 +140,7 @@ class PrinterSettingsTab(QWidget):
         form.addRow("Szerokość etykiety (mm):", self.width_input)
         form.addRow("Wysokość etykiety (mm):", self.height_input)
         form.addRow("Timeout (s):", self.timeout_input)
+        form.addRow("Ciemność wydruku (0-30):", self.darkness_input)
         form.addRow(self.cutter_checkbox)
         form.addRow(self.test_button)
         form.addRow(self.test_result_label)
@@ -147,6 +154,7 @@ class PrinterSettingsTab(QWidget):
             height_mm=self.height_input.value(),
             timeout_s=self.timeout_input.value(),
             cutter_enabled=self.cutter_checkbox.isChecked(),
+            darkness=self.darkness_input.value(),
         )
 
     def apply_to(self, target: PrinterSettings) -> None:
@@ -158,6 +166,7 @@ class PrinterSettingsTab(QWidget):
         target.height_mm = current.height_mm
         target.timeout_s = current.timeout_s
         target.cutter_enabled = current.cutter_enabled
+        target.darkness = current.darkness
 
     def _on_test(self) -> None:
         client = ZebraClient.from_settings(self.current_printer_settings())

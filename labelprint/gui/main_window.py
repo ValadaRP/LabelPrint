@@ -7,6 +7,7 @@ from typing import List, Optional
 
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -37,7 +38,15 @@ from labelprint.gui.widgets import ConnectionStatusBar
 from labelprint.printer.zebra_client import ZebraClient
 from labelprint.services.print_service import PrintResult, PrintService
 
-COL_NAZWA, COL_SYMBOL, COL_EAN, COL_CENA, COL_CENA_POR, COL_ILOSC = range(6)
+COL_NAZWA, COL_SYMBOL, COL_EAN, COL_CENA, COL_CENA_POR, COL_LOKALIZACJA, COL_STAN, COL_ILOSC = range(8)
+
+
+def _format_stock(value: Optional[float]) -> str:
+    if value is None:
+        return ""
+    if value == int(value):
+        return str(int(value))
+    return f"{value:.2f}"
 
 
 class MainWindow(QMainWindow):
@@ -81,7 +90,9 @@ class MainWindow(QMainWindow):
         self.search_input.returnPressed.connect(self._on_search)
         search_button = QPushButton("Szukaj")
         search_button.clicked.connect(self._on_search)
+        self.stock_only_checkbox = QCheckBox("Tylko towary na stanie")
         search_row.addWidget(self.search_input)
+        search_row.addWidget(self.stock_only_checkbox)
         search_row.addWidget(search_button)
         layout.addLayout(search_row)
 
@@ -89,15 +100,18 @@ class MainWindow(QMainWindow):
         self.scanner_input = QLineEdit()
         self.scanner_input.setPlaceholderText("Zeskanuj kod kreskowy i naciśnij Enter…")
         self.scanner_input.returnPressed.connect(self._on_scan)
+        self.instant_print_checkbox = QCheckBox("Drukuj od razu po skanie")
+        self.instant_print_checkbox.setChecked(True)
         import_button = QPushButton("Importuj z CSV…")
         import_button.clicked.connect(self._on_import_csv)
         scanner_row.addWidget(self.scanner_input)
+        scanner_row.addWidget(self.instant_print_checkbox)
         scanner_row.addWidget(import_button)
         layout.addLayout(scanner_row)
 
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["Nazwa", "Symbol", "EAN", "Cena", "Cena porównawcza", "Ilość"]
+            ["Nazwa", "Symbol", "EAN", "Cena", "Cena porównawcza", "Lokalizacja", "Stan magazynowy", "Ilość"]
         )
         self.table.horizontalHeader().setSectionResizeMode(COL_NAZWA, QHeaderView.Stretch)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -207,6 +221,8 @@ class MainWindow(QMainWindow):
             else ""
         )
         self.table.setItem(row, COL_CENA_POR, QTableWidgetItem(cmp_text))
+        self.table.setItem(row, COL_LOKALIZACJA, QTableWidgetItem(product.lokacja or ""))
+        self.table.setItem(row, COL_STAN, QTableWidgetItem(_format_stock(product.stan_magazynowy)))
         spin = QSpinBox()
         spin.setRange(1, 999)
         spin.setValue(quantity)
@@ -234,7 +250,9 @@ class MainWindow(QMainWindow):
             return
         term = self.search_input.text().strip()
         try:
-            products = self.source_repo.search_products(term, self.settings.cennik_tytul)
+            products = self.source_repo.search_products(
+                term, self.settings.cennik_tytul, only_in_stock=self.stock_only_checkbox.isChecked()
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Błąd wyszukiwania", str(exc))
             return
@@ -255,7 +273,21 @@ class MainWindow(QMainWindow):
         if match is None:
             self.statusBar().showMessage(f"Nie znaleziono produktu dla kodu {code}.", 5000)
             return
-        self._add_or_increment_product(match)
+
+        if self.instant_print_checkbox.isChecked():
+            self._print_scanned_product(match)
+        else:
+            self._add_or_increment_product(match)
+
+    def _print_scanned_product(self, product: Product) -> None:
+        if not self._require_ready():
+            return
+        result = self.print_service.print_product(product, quantity=1, force=True)
+        self.status_widget.set_printer(not result.error)
+        if result.error:
+            QMessageBox.warning(self, "Błąd druku", f"{product.nazwa}: {result.message}")
+        else:
+            self.statusBar().showMessage(f"Zeskanowano i wydrukowano: {product.nazwa}", 4000)
 
     def _on_import_csv(self) -> None:
         if not self.source_repo:
