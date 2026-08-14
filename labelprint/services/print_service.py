@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 from labelprint.config.settings import PrinterSettings
 from labelprint.db.history_repository import ACTION_ERROR, ACTION_PRINTED, ACTION_SKIPPED, HistoryRepository
@@ -54,8 +54,8 @@ class PrintService:
     def print_selected(self, items: List[tuple[Product, int]]) -> List[PrintResult]:
         return [self.print_product(product, quantity, force=True) for product, quantity in items]
 
-    def print_bulk_changed(self, cennik_tytul: str) -> List[PrintResult]:
-        products = self.source_repo.get_active_products(cennik_tytul)
+    def print_bulk_changed(self, cennik_tytul: str, limit: Optional[int] = None) -> List[PrintResult]:
+        products = self.source_repo.get_active_products(cennik_tytul, limit=limit)
         history_map = self.history_repo.get_history_map(p.asortyment_id for p in products)
 
         results: List[PrintResult] = []

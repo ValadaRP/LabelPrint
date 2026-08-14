@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -350,17 +351,28 @@ class MainWindow(QMainWindow):
     def _on_print_bulk(self) -> None:
         if not self._require_ready():
             return
+        limit, ok = QInputDialog.getInt(
+            self,
+            "Druk masowy",
+            "Maksymalna liczba produktów do sprawdzenia (0 = wszystkie):",
+            5,  # tymczasowo domyślnie 5 - do testów; zmień na 0, żeby wrócić do całego katalogu
+            0,
+            1_000_000,
+        )
+        if not ok:
+            return
+        limit_info = f"tylko pierwsze {limit} produktów" if limit else "wszystkie aktywne produkty"
         confirm = QMessageBox.question(
             self,
             "Druk masowy",
-            "Zostaną sprawdzone wszystkie aktywne produkty z wybranego cennika i wydrukowane "
+            f"Zostaną sprawdzone {limit_info} z wybranego cennika i wydrukowane "
             "zostaną etykiety tylko dla tych, których cena zmieniła się od ostatniego wydruku.\n\n"
             "Kontynuować?",
         )
         if confirm != QMessageBox.Yes:
             return
         try:
-            results = self.print_service.print_bulk_changed(self.settings.cennik_tytul)
+            results = self.print_service.print_bulk_changed(self.settings.cennik_tytul, limit=limit or None)
         except Exception as exc:
             QMessageBox.critical(self, "Błąd", str(exc))
             return

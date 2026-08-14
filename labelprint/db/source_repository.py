@@ -161,9 +161,11 @@ class SourceRepository:
         cursor.execute(query, cennik_tytul, like_term, like_term, like_term)
         return [Product.from_row(row) for row in cursor.fetchall()]
 
-    def get_active_products(self, cennik_tytul: str, only_in_stock: bool = False) -> List[Product]:
+    def get_active_products(
+        self, cennik_tytul: str, only_in_stock: bool = False, limit: Optional[int] = None
+    ) -> List[Product]:
         query = _BASE_QUERY.format(
-            top_clause="",
+            top_clause=f"TOP ({limit})" if limit else "",
             extra_where="",
             stock_where=_STOCK_ONLY_WHERE if only_in_stock else "",
         )
