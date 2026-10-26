@@ -55,6 +55,7 @@ class AppSettings:
     history_db: DbConnectionSettings = field(default_factory=DbConnectionSettings)
     printer: PrinterSettings = field(default_factory=PrinterSettings)
     cennik_tytul: str = "Cena1"
+    max_results: int = 200  # maksymalna liczba produktów na liście; 0 = bez limitu
 
 
 def load_settings() -> AppSettings:
@@ -69,6 +70,7 @@ def load_settings() -> AppSettings:
         history_db=DbConnectionSettings(**raw.get("history_db", {})),
         printer=PrinterSettings(**raw.get("printer", {})),
         cennik_tytul=raw.get("cennik_tytul", "Cena1"),
+        max_results=raw.get("max_results", 200),
     )
 
 

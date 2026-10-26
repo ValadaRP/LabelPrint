@@ -1,4 +1,11 @@
-"""Main application window: product search/scan/import, printing, status bar."""
+"""Main application window: product search/scan/import, printing, status bar.
+
+Two tabs:
+  - "Wyszukiwanie": free search / barcode scan / CSV import, manual printing.
+  - "Zmienione ceny": browseable list of products that were already printed before
+    and whose price has since changed (same rule as the bulk-print button), with
+    per-row selection or a "print all" action.
+"""
 from __future__ import annotations
 
 import csv
@@ -8,10 +15,12 @@ from typing import List, Optional
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
+    QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -19,6 +28,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -37,9 +47,23 @@ from labelprint.gui.logs_view import LogsDialog
 from labelprint.gui.settings_dialog import SettingsDialog
 from labelprint.gui.widgets import ConnectionStatusBar
 from labelprint.printer.zebra_client import ZebraClient
-from labelprint.services.print_service import PrintResult, PrintService
+from labelprint.services.print_service import ChangedProduct, PrintResult, PrintService
 
 COL_NAZWA, COL_SYMBOL, COL_EAN, COL_CENA, COL_CENA_POR, COL_LOKALIZACJA, COL_STAN, COL_ILOSC = range(8)
+
+(
+    CH_COL_NAZWA,
+    CH_COL_SYMBOL,
+    CH_COL_EAN,
+    CH_COL_CENA_POPRZEDNIA,
+    CH_COL_CENA_AKTUALNA,
+    CH_COL_CENA_POR,
+    CH_COL_LOKALIZACJA,
+    CH_COL_STAN,
+    CH_COL_ILOSC,
+) = range(9)
+
+MAX_RESULTS_OPTIONS = [("200", 200), ("500", 500), ("1000", 1000), ("Wszystkie", None)]
 
 
 def _format_stock(value: Optional[float]) -> str:
@@ -50,11 +74,17 @@ def _format_stock(value: Optional[float]) -> str:
     return f"{value:.2f}"
 
 
+def _cmp_price_text(product: Product) -> str:
+    if not product.jednostka_porownawcza:
+        return ""
+    return f"{product.cena_porownawcza:.2f} / {product.jednostka_porownawcza}"
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LabelPrint — Drukowanie etykiet cenowych")
-        self.resize(950, 620)
+        self.resize(1000, 650)
 
         self.settings: AppSettings = settings_module.load_settings()
         self.user_name = getpass.getuser()
@@ -66,6 +96,7 @@ class MainWindow(QMainWindow):
         self.print_service: Optional[PrintService] = None
 
         self._current_products: List[Product] = []
+        self._current_changed_products: List[Product] = []
 
         self._build_ui()
         self._reload_connections()
@@ -84,6 +115,33 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         layout = QVBoxLayout(central)
+
+        global_row = QHBoxLayout()
+        global_row.addWidget(QLabel("Maks. wyników na liście:"))
+        self.max_results_combo = QComboBox()
+        for label, value in MAX_RESULTS_OPTIONS:
+            self.max_results_combo.addItem(label, value)
+        target = self.settings.max_results or None
+        idx = self.max_results_combo.findData(target)
+        self.max_results_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.max_results_combo.currentIndexChanged.connect(self._on_max_results_changed)
+        global_row.addWidget(self.max_results_combo)
+        global_row.addStretch()
+        layout.addLayout(global_row)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_search_tab(), "Wyszukiwanie")
+        self.tabs.addTab(self._build_changes_tab(), "Zmienione ceny")
+        layout.addWidget(self.tabs)
+
+        self.setCentralWidget(central)
+
+        self.status_widget = ConnectionStatusBar()
+        self.statusBar().addPermanentWidget(self.status_widget)
+
+    def _build_search_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
 
         search_row = QHBoxLayout()
         self.search_input = QLineEdit()
@@ -132,10 +190,52 @@ class MainWindow(QMainWindow):
         buttons_row.addWidget(remove_row_btn)
         layout.addLayout(buttons_row)
 
-        self.setCentralWidget(central)
+        return tab
 
-        self.status_widget = ConnectionStatusBar()
-        self.statusBar().addPermanentWidget(self.status_widget)
+    def _build_changes_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        info_row = QHBoxLayout()
+        info_row.addWidget(
+            QLabel("Produkty wcześniej drukowane, których cena zmieniła się od ostatniego wydruku.")
+        )
+        info_row.addStretch()
+        refresh_button = QPushButton("Odśwież listę")
+        refresh_button.clicked.connect(self._on_refresh_changes)
+        info_row.addWidget(refresh_button)
+        layout.addLayout(info_row)
+
+        self.changes_table = QTableWidget(0, 9)
+        self.changes_table.setHorizontalHeaderLabels(
+            [
+                "Nazwa",
+                "Symbol",
+                "EAN",
+                "Cena poprzednia",
+                "Cena aktualna",
+                "Cena porównawcza",
+                "Lokalizacja",
+                "Stan magazynowy",
+                "Ilość",
+            ]
+        )
+        self.changes_table.horizontalHeader().setSectionResizeMode(CH_COL_NAZWA, QHeaderView.Stretch)
+        self.changes_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.changes_table.setSelectionBehavior(QTableWidget.SelectRows)
+        layout.addWidget(self.changes_table)
+
+        buttons_row = QHBoxLayout()
+        print_selected_btn = QPushButton("Drukuj zaznaczone")
+        print_selected_btn.clicked.connect(self._on_print_selected_changes)
+        print_all_btn = QPushButton("Drukuj wszystkie etykiety z różnicą")
+        print_all_btn.clicked.connect(self._on_print_all_changes)
+        buttons_row.addWidget(print_selected_btn)
+        buttons_row.addWidget(print_all_btn)
+        buttons_row.addStretch()
+        layout.addLayout(buttons_row)
+
+        return tab
 
     # -- connection lifecycle ------------------------------------------
 
@@ -203,7 +303,14 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    # -- table helpers ---------------------------------------------------
+    def _get_max_results(self) -> Optional[int]:
+        return self.max_results_combo.currentData()
+
+    def _on_max_results_changed(self) -> None:
+        self.settings.max_results = self.max_results_combo.currentData() or 0
+        settings_module.save_settings(self.settings)
+
+    # -- search tab: table helpers ---------------------------------------
 
     def _populate_table(self, products: List[Product]) -> None:
         self._current_products = list(products)
@@ -216,12 +323,7 @@ class MainWindow(QMainWindow):
         self.table.setItem(row, COL_SYMBOL, QTableWidgetItem(product.symbol))
         self.table.setItem(row, COL_EAN, QTableWidgetItem(product.kod_kreskowy or ""))
         self.table.setItem(row, COL_CENA, QTableWidgetItem(f"{product.cena_brutto:.2f}"))
-        cmp_text = (
-            f"{product.cena_porownawcza:.2f} / {product.jednostka_porownawcza}"
-            if product.jednostka_porownawcza
-            else ""
-        )
-        self.table.setItem(row, COL_CENA_POR, QTableWidgetItem(cmp_text))
+        self.table.setItem(row, COL_CENA_POR, QTableWidgetItem(_cmp_price_text(product)))
         self.table.setItem(row, COL_LOKALIZACJA, QTableWidgetItem(product.lokacja or ""))
         self.table.setItem(row, COL_STAN, QTableWidgetItem(_format_stock(product.stan_magazynowy)))
         spin = QSpinBox()
@@ -243,7 +345,7 @@ class MainWindow(QMainWindow):
         self._fill_row(row, product, quantity)
         self.table.selectRow(row)
 
-    # -- actions -----------------------------------------------------
+    # -- search tab: actions -----------------------------------------------
 
     def _on_search(self) -> None:
         if not self.source_repo:
@@ -252,7 +354,10 @@ class MainWindow(QMainWindow):
         term = self.search_input.text().strip()
         try:
             products = self.source_repo.search_products(
-                term, self.settings.cennik_tytul, only_in_stock=self.stock_only_checkbox.isChecked()
+                term,
+                self.settings.cennik_tytul,
+                limit=self._get_max_results(),
+                only_in_stock=self.stock_only_checkbox.isChecked(),
             )
         except Exception as exc:
             QMessageBox.critical(self, "Błąd wyszukiwania", str(exc))
@@ -365,8 +470,10 @@ class MainWindow(QMainWindow):
         confirm = QMessageBox.question(
             self,
             "Druk masowy",
-            f"Zostaną sprawdzone {limit_info} z wybranego cennika i wydrukowane "
-            "zostaną etykiety tylko dla tych, których cena zmieniła się od ostatniego wydruku.\n\n"
+            f"Zostaną sprawdzone {limit_info} z wybranego cennika. Etykieta wydrukuje się "
+            "tylko dla produktów, które były już wcześniej wydrukowane (mają wpis w historii) "
+            "i od tamtej pory zmieniła się ich cena. Produkty nigdy wcześniej niedrukowane "
+            "zostaną pominięte.\n\n"
             "Kontynuować?",
         )
         if confirm != QMessageBox.Yes:
@@ -377,6 +484,92 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Błąd", str(exc))
             return
         self._show_print_summary(results)
+
+    def _on_remove_selected_rows(self) -> None:
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()}, reverse=True)
+        for row in rows:
+            self.table.removeRow(row)
+            del self._current_products[row]
+
+    # -- changes tab: table helpers ---------------------------------------
+
+    def _populate_changes_table(self, changed: List[ChangedProduct]) -> None:
+        self._current_changed_products = [c.product for c in changed]
+        self.changes_table.setRowCount(len(changed))
+        for row, c in enumerate(changed):
+            product = c.product
+            self.changes_table.setItem(row, CH_COL_NAZWA, QTableWidgetItem(product.nazwa))
+            self.changes_table.setItem(row, CH_COL_SYMBOL, QTableWidgetItem(product.symbol))
+            self.changes_table.setItem(row, CH_COL_EAN, QTableWidgetItem(product.kod_kreskowy or ""))
+            self.changes_table.setItem(
+                row, CH_COL_CENA_POPRZEDNIA, QTableWidgetItem(f"{c.previous_cena_brutto:.2f}")
+            )
+            self.changes_table.setItem(row, CH_COL_CENA_AKTUALNA, QTableWidgetItem(f"{product.cena_brutto:.2f}"))
+            self.changes_table.setItem(row, CH_COL_CENA_POR, QTableWidgetItem(_cmp_price_text(product)))
+            self.changes_table.setItem(row, CH_COL_LOKALIZACJA, QTableWidgetItem(product.lokacja or ""))
+            self.changes_table.setItem(row, CH_COL_STAN, QTableWidgetItem(_format_stock(product.stan_magazynowy)))
+            spin = QSpinBox()
+            spin.setRange(1, 999)
+            spin.setValue(1)
+            self.changes_table.setCellWidget(row, CH_COL_ILOSC, spin)
+
+    # -- changes tab: actions ----------------------------------------------
+
+    def _on_refresh_changes(self) -> None:
+        if not self._require_ready():
+            return
+        try:
+            changed = self.print_service.get_changed_products(
+                self.settings.cennik_tytul, limit=self._get_max_results()
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Błąd", str(exc))
+            return
+        self._populate_changes_table(changed)
+        self.statusBar().showMessage(f"Znaleziono {len(changed)} produktów ze zmienioną ceną.", 5000)
+
+    def _on_print_selected_changes(self) -> None:
+        if not self._require_ready():
+            return
+        selected_rows = sorted({index.row() for index in self.changes_table.selectionModel().selectedRows()})
+        if not selected_rows:
+            QMessageBox.information(self, "Brak zaznaczenia", "Zaznacz przynajmniej jeden produkt w tabeli.")
+            return
+        items = []
+        for row in selected_rows:
+            product = self._current_changed_products[row]
+            spin = self.changes_table.cellWidget(row, CH_COL_ILOSC)
+            quantity = spin.value() if spin else 1
+            items.append((product, quantity))
+        results = self.print_service.print_selected(items)
+        self._show_print_summary(results)
+        self._on_refresh_changes()
+
+    def _on_print_all_changes(self) -> None:
+        if not self._require_ready():
+            return
+        if not self._current_changed_products:
+            QMessageBox.information(
+                self, "Brak pozycji", "Lista jest pusta. Kliknij najpierw „Odśwież listę”."
+            )
+            return
+        confirm = QMessageBox.question(
+            self,
+            "Druk",
+            f"Wydrukować etykiety dla wszystkich {len(self._current_changed_products)} pozycji z listy?",
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        items = []
+        for row, product in enumerate(self._current_changed_products):
+            spin = self.changes_table.cellWidget(row, CH_COL_ILOSC)
+            quantity = spin.value() if spin else 1
+            items.append((product, quantity))
+        results = self.print_service.print_selected(items)
+        self._show_print_summary(results)
+        self._on_refresh_changes()
+
+    # -- shared -----------------------------------------------------
 
     def _show_print_summary(self, results: List[PrintResult]) -> None:
         printed = sum(1 for r in results if r.printed)
@@ -389,12 +582,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Wyniki druku", message + "\n\n" + details)
         else:
             self.statusBar().showMessage(message, 8000)
-
-    def _on_remove_selected_rows(self) -> None:
-        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()}, reverse=True)
-        for row in rows:
-            self.table.removeRow(row)
-            del self._current_products[row]
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.settings, self)

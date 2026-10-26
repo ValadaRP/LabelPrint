@@ -19,6 +19,12 @@ class PrintResult:
     error: bool = False
 
 
+@dataclass
+class ChangedProduct:
+    product: Product
+    previous_cena_brutto: float
+
+
 class PrintService:
     def __init__(
         self,
@@ -55,16 +61,43 @@ class PrintService:
         return [self.print_product(product, quantity, force=True) for product, quantity in items]
 
     def print_bulk_changed(self, cennik_tytul: str, limit: Optional[int] = None) -> List[PrintResult]:
+        """Drukuje tylko produkty, które już miały wcześniej wydrukowaną etykietę
+        (mają wpis w historii) i od tamtej pory zmieniła się ich cena. Produkty nigdy
+        wcześniej niedrukowane są pomijane -- to nie jest tryb "wydrukuj cały katalog".
+        """
         products = self.source_repo.get_active_products(cennik_tytul, limit=limit)
         history_map = self.history_repo.get_history_map(p.asortyment_id for p in products)
 
         results: List[PrintResult] = []
         for product in products:
             record = history_map.get(product.asortyment_id)
-            changed = record is None or round(record.cena_brutto, 2) != round(product.cena_brutto, 2)
-            if not changed:
+            if record is None:
+                self.history_repo.insert_log(
+                    ACTION_SKIPPED, self.user_name, product, "Nigdy wcześniej niedrukowane - pominięto."
+                )
+                results.append(PrintResult(product, printed=False, message="Nigdy wcześniej niedrukowane - pominięto."))
+                continue
+            if round(record.cena_brutto, 2) == round(product.cena_brutto, 2):
                 self.history_repo.insert_log(ACTION_SKIPPED, self.user_name, product, "Cena bez zmian.")
                 results.append(PrintResult(product, printed=False, message="Cena bez zmian."))
                 continue
             results.append(self.print_product(product, quantity=1, force=True))
         return results
+
+    def get_changed_products(self, cennik_tytul: str, limit: Optional[int] = None) -> List[ChangedProduct]:
+        """Read-only listing (no logging) of products already printed before whose price
+        has since changed -- used by the "Zmienione ceny" tab. Same filtering rule as
+        print_bulk_changed, but doesn't print anything, just returns the list to browse.
+        """
+        products = self.source_repo.get_active_products(cennik_tytul, limit=limit)
+        history_map = self.history_repo.get_history_map(p.asortyment_id for p in products)
+
+        changed: List[ChangedProduct] = []
+        for product in products:
+            record = history_map.get(product.asortyment_id)
+            if record is None:
+                continue
+            if round(record.cena_brutto, 2) == round(product.cena_brutto, 2):
+                continue
+            changed.append(ChangedProduct(product, record.cena_brutto))
+        return changed

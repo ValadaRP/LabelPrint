@@ -11,7 +11,7 @@ from typing import Dict, Iterable, List, Optional
 
 import pyodbc
 
-from labelprint.db.source_repository import Product
+from labelprint.db.source_repository import Product, _escape_sql_literal
 
 _ENSURE_SCHEMA_SQL = """
 IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'PrintHistory')
@@ -86,18 +86,22 @@ class HistoryRepository:
         self._conn.commit()
 
     def get_history_map(self, asortyment_ids: Iterable[int]) -> Dict[int, PrintHistoryRecord]:
-        ids = list(asortyment_ids)
+        # Ids are inlined as literals (they're plain ints, so this is injection-safe)
+        # instead of a dynamically-sized "?" list -- ODBC Driver 17 has been observed to
+        # mis-prepare statements with a runtime-varying number of "?" markers and report
+        # "COUNT field incorrect or syntax error" (SQLSTATE 07002) even when the count
+        # matches exactly. See the identical workaround in source_repository.py.
+        ids = [int(i) for i in asortyment_ids]
         if not ids:
             return {}
-        placeholders = ",".join("?" for _ in ids)
+        id_list = ",".join(str(i) for i in ids)
         cursor = self._conn.cursor()
         cursor.execute(
             f"""
             SELECT AsortymentId, CenaBrutto, CenaPorownawcza, LastPrintedAtUtc, LastPrintedBy
             FROM PrintHistory
-            WHERE AsortymentId IN ({placeholders})
-            """,
-            *ids,
+            WHERE AsortymentId IN ({id_list})
+            """
         )
         result: Dict[int, PrintHistoryRecord] = {}
         for row in cursor.fetchall():
@@ -180,28 +184,25 @@ class HistoryRepository:
         action_filter: Optional[str] = None,
         limit: int = 500,
     ) -> List[LogEntry]:
+        # Values inlined as escaped literals rather than "?" params -- see the note in
+        # get_history_map() above for why.
         conditions = []
-        params: List[object] = []
         if date_from is not None:
-            conditions.append("TimestampUtc >= ?")
-            params.append(date_from)
+            conditions.append(f"TimestampUtc >= '{date_from.strftime('%Y-%m-%d %H:%M:%S')}'")
         if date_to is not None:
-            conditions.append("TimestampUtc <= ?")
-            params.append(date_to)
+            conditions.append(f"TimestampUtc <= '{date_to.strftime('%Y-%m-%d %H:%M:%S')}'")
         if action_filter:
-            conditions.append("Action = ?")
-            params.append(action_filter)
+            conditions.append(f"Action = '{_escape_sql_literal(action_filter)}'")
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         cursor = self._conn.cursor()
         cursor.execute(
             f"""
-            SELECT TOP ({limit}) Id, TimestampUtc, AsortymentId, Symbol, Nazwa, CenaBrutto,
+            SELECT TOP ({int(limit)}) Id, TimestampUtc, AsortymentId, Symbol, Nazwa, CenaBrutto,
                    Action, Message, UserName
             FROM PrintLog
             {where_clause}
             ORDER BY TimestampUtc DESC
-            """,
-            *params,
+            """
         )
         return [
             LogEntry(

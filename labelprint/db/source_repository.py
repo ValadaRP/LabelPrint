@@ -132,7 +132,7 @@ LEFT JOIN ModelDanychContainer.PozycjeCennika pc
     ON pc.Asortyment_Id = a.Id
 INNER JOIN ModelDanychContainer.Cenniki c
     ON c.Id = pc.Cennik_Id
-WHERE c.Tytul = ?
+WHERE c.Tytul = '{{cennik_literal}}'
   AND {ACTIVE_FLAG_CONDITION}
   {{extra_where}}
   {{stock_where}}
@@ -140,6 +140,19 @@ ORDER BY a.Nazwa
 """
 
 _STOCK_ONLY_WHERE = f"AND ({_STOCK_EXPRESSION}) > 0"
+
+
+def _escape_sql_literal(value: str) -> str:
+    """Escapes a value for safe inline use as a T-SQL string literal (doubles quotes).
+
+    Used instead of `?` parameter binding for this specific query: with its many
+    OUTER APPLY blocks, ODBC Driver 17 has been observed to mis-prepare the statement
+    and report "COUNT field incorrect or syntax error" (SQLSTATE 07002) even when the
+    number of `?` markers matches the number of bound parameters exactly. Inlining the
+    (low-risk, app-controlled -- price list name, search box text) values as escaped
+    literals sidesteps the driver's parameter-count handling entirely.
+    """
+    return (value or "").replace("'", "''")
 
 
 @dataclass
@@ -178,16 +191,19 @@ class SourceRepository:
         self._conn = connection
 
     def search_products(
-        self, term: str, cennik_tytul: str, limit: int = 200, only_in_stock: bool = False
+        self, term: str, cennik_tytul: str, limit: Optional[int] = 200, only_in_stock: bool = False
     ) -> List[Product]:
+        like_term = _escape_sql_literal(f"%{term}%")
         query = _BASE_QUERY.format(
-            top_clause=f"TOP ({limit})",
-            extra_where="AND (a.Nazwa LIKE ? OR a.Symbol LIKE ? OR kk.Kod LIKE ?)",
+            top_clause=f"TOP ({limit})" if limit else "",
+            extra_where=(
+                f"AND (a.Nazwa LIKE '{like_term}' OR a.Symbol LIKE '{like_term}' OR kk.Kod LIKE '{like_term}')"
+            ),
             stock_where=_STOCK_ONLY_WHERE if only_in_stock else "",
+            cennik_literal=_escape_sql_literal(cennik_tytul),
         )
-        like_term = f"%{term}%"
         cursor = self._conn.cursor()
-        cursor.execute(query, cennik_tytul, like_term, like_term, like_term)
+        cursor.execute(query)
         return [Product.from_row(row) for row in cursor.fetchall()]
 
     def get_active_products(
@@ -197,9 +213,10 @@ class SourceRepository:
             top_clause=f"TOP ({limit})" if limit else "",
             extra_where="",
             stock_where=_STOCK_ONLY_WHERE if only_in_stock else "",
+            cennik_literal=_escape_sql_literal(cennik_tytul),
         )
         cursor = self._conn.cursor()
-        cursor.execute(query, cennik_tytul)
+        cursor.execute(query)
         return [Product.from_row(row) for row in cursor.fetchall()]
 
     def get_price_lists(self) -> List[str]:
